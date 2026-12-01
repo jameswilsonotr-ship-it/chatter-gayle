@@ -20,15 +20,30 @@ jobs:
         with:
           java-version: '21'
           distribution: 'temurin'
-          cache: 'gradle'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 16.0
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Export Android SDK Paths & Accept Licenses
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
 
-      - name: Prepare Release Keystore (Secrets or Auto-Generated Fallback)
+      - name: Prepare Release & Debug Keystores
         id: keystore
         shell: bash
         env:
@@ -37,11 +52,14 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+          fi
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-            echo "STORE_PASSWORD=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=$KEY_PASSWORD" >> $GITHUB_ENV
-            echo "KEY_ALIAS=${KEY_ALIAS:-upload}" >> $GITHUB_ENV
+            echo "STORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
           else
             keytool -genkeypair -v \
               -keystore my-upload-key.jks \
@@ -50,11 +68,11 @@ jobs:
               -storepass voxstudio-release \
               -keypass voxstudio-release \
               -dname "CN=Vox Studio, OU=Audio, O=VoxBunny, L=San Francisco, S=CA, C=US"
-            echo "STORE_PASSWORD=voxstudio-release" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=voxstudio-release" >> $GITHUB_ENV
-            echo "KEY_ALIAS=upload" >> $GITHUB_ENV
+            echo "STORE_PASSWORD=voxstudio-release" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=voxstudio-release" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=upload" >> "$GITHUB_ENV"
           fi
-          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> $GITHUB_ENV
+          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
 
       - name: Verify Dependencies & Run Unit Tests
         run: |
@@ -65,12 +83,17 @@ jobs:
         run: |
           gradle :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
 
-      - name: Stage Release Artifacts
+      - name: Stage & Verify Signed Release Artifacts
         shell: bash
         run: |
           mkdir -p release-artifacts
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           AAB_SRC=$(find app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+          if [ -z "$APK_SRC" ] || [ -z "$AAB_SRC" ]; then
+            echo "Expected release APK and AAB outputs were not found."
+            exit 1
+          fi
+          apksigner verify --print-certs "$APK_SRC"
           cp "$APK_SRC" "release-artifacts/VoxStudio-v1.0.0-${GITHUB_RUN_NUMBER}.apk"
           cp "$AAB_SRC" "release-artifacts/VoxStudio-v1.0.0-${GITHUB_RUN_NUMBER}.aab"
           ls -lh release-artifacts/
