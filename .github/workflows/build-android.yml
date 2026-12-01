@@ -1,0 +1,93 @@
+name: Build & Release Vox Studio Android APK/AAB
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Release Keystore (Secrets or Auto-Generated Fallback)
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            echo "STORE_PASSWORD=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> $GITHUB_ENV
+            echo "KEY_ALIAS=${KEY_ALIAS:-upload}" >> $GITHUB_ENV
+          else
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias upload \
+              -storepass voxstudio-release \
+              -keypass voxstudio-release \
+              -dname "CN=Vox Studio, OU=Audio, O=VoxBunny, L=San Francisco, S=CA, C=US"
+            echo "STORE_PASSWORD=voxstudio-release" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=voxstudio-release" >> $GITHUB_ENV
+            echo "KEY_ALIAS=upload" >> $GITHUB_ENV
+          fi
+          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> $GITHUB_ENV
+
+      - name: Verify Dependencies & Run Unit Tests
+        run: |
+          gradle :app:dependencies --configuration releaseRuntimeClasspath || true
+          gradle :app:testDebugUnitTest --no-daemon
+
+      - name: Build Signed Release APK and AAB
+        run: |
+          gradle :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Stage Release Artifacts
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          AAB_SRC=$(find app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+          cp "$APK_SRC" "release-artifacts/VoxStudio-v1.0.0-${GITHUB_RUN_NUMBER}.apk"
+          cp "$AAB_SRC" "release-artifacts/VoxStudio-v1.0.0-${GITHUB_RUN_NUMBER}.aab"
+          ls -lh release-artifacts/
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoxStudio-Android-v1.0.0-${{ github.run_number }}
+          path: release-artifacts/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-${{ github.run_number }}
+          name: Vox Studio v1.0.0 (Build ${{ github.run_number }})
+          draft: false
+          prerelease: false
+          files: |
+            release-artifacts/VoxStudio-v1.0.0-${{ github.run_number }}.apk
+            release-artifacts/VoxStudio-v1.0.0-${{ github.run_number }}.aab

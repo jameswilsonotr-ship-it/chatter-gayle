@@ -1,0 +1,6 @@
+{
+  "name": "Vox Studio",
+  "description": "Offline pro-audio neural TTS and Tensor NPU studio powered by ONNX Runtime CPU SIMD and native Android LiteRT-LM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
