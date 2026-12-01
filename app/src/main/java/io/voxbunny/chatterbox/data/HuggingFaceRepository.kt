@@ -184,9 +184,11 @@ class HuggingFaceRepository(private val context: Context) {
             }
         }
 
-        // Always pull tokenizer.json / config.json if present for real tokenization
-        listOf("tokenizer.json", "config.json", "vocab.json").forEach { meta ->
-            siblings.firstOrNull { it.equals(meta, ignoreCase = true) }?.let { result += it }
+        // Always pull tokenizer.json / config.json / generation_config.json / Cangjie5_TC.json if present
+        listOf("tokenizer.json", "config.json", "generation_config.json", "vocab.json", "Cangjie5_TC.json").forEach { meta ->
+            siblings.firstOrNull {
+                it.equals(meta, ignoreCase = true) || it.endsWith("/$meta", ignoreCase = true)
+            }?.let { result += it }
         }
 
         return result

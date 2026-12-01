@@ -113,14 +113,20 @@ object ModelPresetRegistry {
         ),
         ModelPreset(
             id = "chatterbox_multilingual_q4",
-            displayName = "[TTS] Chatterbox Multilingual Q4 (23 Languages • Single-File CPU SIMD)",
+            displayName = "[TTS] Chatterbox Multilingual Q4 (23 Languages • 4-Component CPU SIMD)",
             shortLabel = "Chatterbox Multi Q4",
             repoId = "ipsilondev/chatterbox-multilingual-ONNX-q4",
             fallbackRepoId = "onnx-community/chatterbox-multilingual-ONNX",
             mode = EngineMode.TTS_ONNX,
-            ttsArchitecture = TtsArchitecture.CHATTERBOX_SINGLE_FILE,
+            ttsArchitecture = TtsArchitecture.CHATTERBOX_MULTI_COMPONENT,
+            dtypeMap = PerModuleDtypeMap(
+                embedTokens = "fp32",
+                speechEncoder = "fp32",
+                languageModel = "q4",
+                conditionalDecoder = "fp32",
+            ),
             supportsLanguages = true,
-            notes = "790 MB single-file Q4 ONNX • 23 languages • auto-fallback repo probe",
+            notes = "790 MB 4-component Q4 ONNX • 23 languages • auto-fallback repo probe",
         ),
         ModelPreset(
             id = "chatterbox_turbo_350m",

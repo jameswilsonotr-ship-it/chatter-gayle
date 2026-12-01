@@ -1,116 +1,355 @@
-name: Build & Release Vox Studio Android APK/AAB
+name: Build Android APK & AAB
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  APP_NAME: VoxStudio
+  APP_VERSION: v1.0.0
+  JAVA_VERSION: '21'
+  GRADLE_VERSION: '9.3.1'
+  BUILD_TOOLS_PRIMARY: '36.1.0'
+  BUILD_TOOLS_FALLBACK: '36.0.0'
+
 jobs:
   build-android:
+    name: Build, Verify & Release (API 36.1 / Gradle 9.3.1)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
           distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: 16.0
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-
-      - name: Export Android SDK Paths & Accept Licenses
+      - name: Provision Android SDK 36.1 & Command-Line Tools
         shell: bash
         run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          set -euo pipefail
 
-      - name: Setup Gradle
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sudo mkdir -p "$SDK_ROOT"
+          if [ ! -w "$SDK_ROOT" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT"
+          fi
+
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+
+          CMDLINE_BIN="$SDK_ROOT/cmdline-tools/latest/bin"
+          if [ ! -x "$CMDLINE_BIN/sdkmanager" ]; then
+            echo "cmdline-tools missing at $CMDLINE_BIN; resolving latest archive from repository2-1.xml..."
+            REPO_XML_URL="https://dl.google.com/android/repository/repository2-1.xml"
+            TMP_SDK_DIR="$(mktemp -d)"
+            curl -fsSL --retry 3 --retry-delay 3 "$REPO_XML_URL" -o "$TMP_SDK_DIR/repository2-1.xml"
+
+            CMDLINE_ZIP="$(python3 -c '
+          import re, sys, xml.etree.ElementTree as ET
+          data = open(sys.argv[1], "rb").read()
+          found = ""
+          try:
+              for pkg in ET.fromstring(data).iter():
+                  if pkg.tag.endswith("remotePackage") and pkg.attrib.get("path") == "cmdline-tools;latest":
+                      for arch in pkg.iter():
+                          if arch.tag.endswith("archive"):
+                              os_el = [e.text for e in arch.iter() if e.tag.endswith("host-os")]
+                              urls = [e.text for e in arch.iter() if e.tag.endswith("url") and e.text and "commandlinetools-linux-" in e.text]
+                              if "linux" in os_el and urls:
+                                  found = urls[0].strip()
+                                  break
+                  if found:
+                      break
+          except Exception:
+              pass
+          if not found:
+              m = re.findall(r"commandlinetools-linux-[0-9]+_latest\.zip", data.decode("utf-8", "ignore"))
+              found = m[0] if m else ""
+          print(found)
+          ' "$TMP_SDK_DIR/repository2-1.xml")"
+
+            if [ -z "$CMDLINE_ZIP" ]; then
+              echo "::error::Unable to resolve commandlinetools-linux-*_latest.zip from $REPO_XML_URL"
+              rm -rf "$TMP_SDK_DIR"
+              exit 1
+            fi
+
+            echo "Downloading official Android command-line tools archive: $CMDLINE_ZIP"
+            curl -fL --retry 3 --retry-delay 3 \
+              "https://dl.google.com/android/repository/${CMDLINE_ZIP}" \
+              -o "$TMP_SDK_DIR/cmdline-tools.zip"
+            unzip -q "$TMP_SDK_DIR/cmdline-tools.zip" -d "$TMP_SDK_DIR/extracted"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "$TMP_SDK_DIR/extracted/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf "$TMP_SDK_DIR"
+          fi
+
+          SDKMANAGER="$CMDLINE_BIN/sdkmanager"
+          echo "Using sdkmanager at $SDKMANAGER (version: $("$SDKMANAGER" --version || true))"
+
+          write_sdk_licenses() {
+            mkdir -p "$SDK_ROOT/licenses"
+            printf '%s\n' \
+              "8933bad161af4178b1185d1a37fbf41ea5269c55" \
+              "d56f5187479451eabf01fb78af6dfcb131a6481e" \
+              "24333f8a63b6825ea9c5514f83c2829b004d1fee" \
+              "859f317696f67ef3d7f30a50a5560e7834b43903" \
+              > "$SDK_ROOT/licenses/android-sdk-license"
+            printf '%s\n' \
+              "84831b9409646a918e30573bab4c9c91346d8abd" \
+              "504667f4c0de7af1a06de9f4b1727b84351f2910" \
+              > "$SDK_ROOT/licenses/android-sdk-preview-license"
+          }
+
+          # Write SDK license hashes explicitly (cmdline-tools 20.0+ makes --licenses a no-op without creating this file)
+          write_sdk_licenses
+
+          PACKAGES=(
+            "platform-tools"
+            "platforms;android-36.1"
+            "platforms;android-36"
+            "build-tools;${BUILD_TOOLS_PRIMARY}"
+            "build-tools;${BUILD_TOOLS_FALLBACK}"
+          )
+
+          # Prevent SIGPIPE (exit 141) under pipefail when cmdline-tools 20.0+ delegates to `android sdk install` without reading stdin
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "${PACKAGES[@]}"
+          SDK_EXIT="${PIPESTATUS[1]}"
+          set -o pipefail
+          if [ "$SDK_EXIT" -ne 0 ]; then
+            echo "::error::sdkmanager package install failed with exit code $SDK_EXIT"
+            exit "$SDK_EXIT"
+          fi
+
+          # Re-assert license hashes after SDK installation for AGP 9.1.1 verification
+          write_sdk_licenses
+
+          test -d "$SDK_ROOT/platforms/android-36.1"
+          test -d "$SDK_ROOT/platforms/android-36"
+          test -x "$SDK_ROOT/build-tools/${BUILD_TOOLS_PRIMARY}/apksigner"
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "$SDK_ROOT/cmdline-tools/latest/bin"
+            echo "$SDK_ROOT/platform-tools"
+            echo "$SDK_ROOT/build-tools/${BUILD_TOOLS_PRIMARY}"
+          } >> "$GITHUB_PATH"
+
+      - name: Set up Gradle ${{ env.GRADLE_VERSION }}
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.3.1'
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
-      - name: Prepare Release & Debug Keystores
-        id: keystore
+      - name: Prepare Debug & Release Keystores
         shell: bash
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
-          fi
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-            echo "STORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=${KEY_ALIAS:-upload}" >> "$GITHUB_ENV"
+          set -euo pipefail
+
+          # 1. Ensure ${rootDir}/debug.keystore exists for debug and unit-test tasks
+          if [ -f "debug.keystore" ]; then
+            echo "Using existing debug.keystore in repository root."
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Decoding debug.keystore from debug.keystore.base64..."
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
           else
-            keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias upload \
-              -storepass voxstudio-release \
-              -keypass voxstudio-release \
-              -dname "CN=Vox Studio, OU=Audio, O=VoxBunny, L=San Francisco, S=CA, C=US"
-            echo "STORE_PASSWORD=voxstudio-release" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=voxstudio-release" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=upload" >> "$GITHUB_ENV"
+            echo "Generating standard Android debug.keystore via keytool..."
+            keytool -genkeypair \
+              -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
+              -storetype PKCS12 \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
-          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
 
-      - name: Verify Dependencies & Run Unit Tests
-        run: |
-          gradle :app:dependencies --configuration releaseRuntimeClasspath || true
-          gradle :app:testDebugUnitTest --no-daemon
+          # 2. Prepare ${rootDir}/my-upload-key.jks for release signing
+          RELEASE_KS_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          rm -f "$RELEASE_KS_PATH"
 
-      - name: Build Signed Release APK and AAB
-        run: |
-          gradle :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+          if [ -n "${SECRET_KEYSTORE_B64}" ] && [ -n "${SECRET_KEYSTORE_PASSWORD}" ] && [ -n "${SECRET_KEY_PASSWORD}" ]; then
+            echo "Decoding production release keystore from ANDROID_KEYSTORE_BASE64 secret..."
+            printf '%s' "${SECRET_KEYSTORE_B64}" | tr -d '[:space:]' | base64 -d > "$RELEASE_KS_PATH"
+            RESOLVED_STORE_PASS="${SECRET_KEYSTORE_PASSWORD}"
+            RESOLVED_KEY_PASS="${SECRET_KEY_PASSWORD}"
+            RESOLVED_KEY_ALIAS="${SECRET_KEY_ALIAS:-upload}"
 
-      - name: Stage & Verify Signed Release Artifacts
+            if [ "$RESOLVED_KEY_ALIAS" != "upload" ] && ! grep -q "KEY_ALIAS" app/build.gradle.kts 2>/dev/null; then
+              echo "Aligning temporary CI keystore alias '$RESOLVED_KEY_ALIAS' -> 'upload' to match app/build.gradle.kts..."
+              keytool -changealias \
+                -keystore "$RELEASE_KS_PATH" \
+                -alias "$RESOLVED_KEY_ALIAS" \
+                -destalias "upload" \
+                -storepass "$RESOLVED_STORE_PASS" \
+                -keypass "$RESOLVED_KEY_PASS"
+              RESOLVED_KEY_ALIAS="upload"
+            fi
+          else
+            echo "::notice::Release signing secrets not configured; generating ephemeral CI upload keystore (alias: upload)."
+            EPHEMERAL_PASS="$(openssl rand -hex 20)"
+            RESOLVED_STORE_PASS="${EPHEMERAL_PASS}"
+            RESOLVED_KEY_PASS="${EPHEMERAL_PASS}"
+            RESOLVED_KEY_ALIAS="upload"
+            keytool -genkeypair \
+              -keystore "$RELEASE_KS_PATH" \
+              -storetype PKCS12 \
+              -alias "$RESOLVED_KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$RESOLVED_STORE_PASS" \
+              -keypass "$RESOLVED_KEY_PASS" \
+              -dname "CN=Vox Studio CI Upload,OU=Mobile,O=VoxBunny,C=US"
+          fi
+
+          echo "::add-mask::${RESOLVED_STORE_PASS}"
+          echo "::add-mask::${RESOLVED_KEY_PASS}"
+
+          {
+            echo "KEYSTORE_PATH=${RELEASE_KS_PATH}"
+            echo "STORE_PASSWORD=${RESOLVED_STORE_PASS}"
+            echo "KEYSTORE_PASSWORD=${RESOLVED_STORE_PASS}"
+            echo "KEY_PASSWORD=${RESOLVED_KEY_PASS}"
+            echo "KEY_ALIAS=${RESOLVED_KEY_ALIAS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Debug Unit Tests
         shell: bash
         run: |
-          mkdir -p release-artifacts
-          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          AAB_SRC=$(find app/build/outputs/bundle/release -name "*.aab" | head -n 1)
-          if [ -z "$APK_SRC" ] || [ -z "$AAB_SRC" ]; then
-            echo "Expected release APK and AAB outputs were not found."
+          set -euo pipefail
+          gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build Debug APK, Signed Release APK & Signed Release AAB
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle :app:assembleDebug :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Stage Artifacts & Verify Signatures with apksigner
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APKSIGNER="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_PRIMARY}/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner executable not found at $APKSIGNER"
             exit 1
           fi
-          apksigner verify --print-certs "$APK_SRC"
-          cp "$APK_SRC" "release-artifacts/VoxStudio-v1.0.0-${GITHUB_RUN_NUMBER}.apk"
-          cp "$AAB_SRC" "release-artifacts/VoxStudio-v1.0.0-${GITHUB_RUN_NUMBER}.aab"
-          ls -lh release-artifacts/
 
-      - name: Upload Build Artifacts
+          DEBUG_APK_SRC="$(find app/build/outputs/apk/debug -type f -name '*.apk' | sort | head -n 1)"
+          RELEASE_APK_SRC="$(find app/build/outputs/apk/release -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)"
+          RELEASE_AAB_SRC="$(find app/build/outputs/bundle/release -type f -name '*.aab' | sort | head -n 1)"
+
+          if [ -z "$DEBUG_APK_SRC" ] || [ ! -f "$DEBUG_APK_SRC" ]; then
+            echo "::error::Debug APK not found under app/build/outputs/apk/debug"
+            exit 1
+          fi
+          if [ -z "$RELEASE_APK_SRC" ] || [ ! -f "$RELEASE_APK_SRC" ]; then
+            echo "::error::Signed Release APK not found under app/build/outputs/apk/release"
+            ls -laR app/build/outputs/apk/ || true
+            exit 1
+          fi
+          if [ -z "$RELEASE_AAB_SRC" ] || [ ! -f "$RELEASE_AAB_SRC" ]; then
+            echo "::error::Signed Release AAB not found under app/build/outputs/bundle/release"
+            ls -laR app/build/outputs/bundle/ || true
+            exit 1
+          fi
+
+          mkdir -p dist
+          RELEASE_APK_OUT="dist/${APP_NAME}-${APP_VERSION}-${GITHUB_RUN_NUMBER}.apk"
+          DEBUG_APK_OUT="dist/${APP_NAME}-${APP_VERSION}-debug-${GITHUB_RUN_NUMBER}.apk"
+          RELEASE_AAB_OUT="dist/${APP_NAME}-${APP_VERSION}-${GITHUB_RUN_NUMBER}.aab"
+
+          cp -v "$RELEASE_APK_SRC" "$RELEASE_APK_OUT"
+          cp -v "$DEBUG_APK_SRC" "$DEBUG_APK_OUT"
+          cp -v "$RELEASE_AAB_SRC" "$RELEASE_AAB_OUT"
+
+          echo "Verifying Signed Release APK signature via $APKSIGNER..."
+          "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK_OUT"
+
+          echo "Verifying Debug APK signature via $APKSIGNER..."
+          "$APKSIGNER" verify --verbose --print-certs "$DEBUG_APK_OUT"
+
+          echo "Verifying Signed Release AAB signature via jarsigner..."
+          jarsigner -verify "$RELEASE_AAB_OUT"
+
+          sha256sum "$RELEASE_APK_OUT" "$DEBUG_APK_OUT" "$RELEASE_AAB_OUT"
+
+      - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoxStudio-Android-v1.0.0-${{ github.run_number }}
-          path: release-artifacts/*
+          name: VoxStudio-v1.0.0-${{ github.run_number }}.apk
+          path: dist/VoxStudio-v1.0.0-${{ github.run_number }}.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoxStudio-v1.0.0-debug-${{ github.run_number }}.apk
+          path: dist/VoxStudio-v1.0.0-debug-${{ github.run_number }}.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload Signed Release AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoxStudio-v1.0.0-${{ github.run_number }}.aab
+          path: dist/VoxStudio-v1.0.0-${{ github.run_number }}.aab
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: v1.0.0-${{ github.run_number }}
-          name: Vox Studio v1.0.0 (Build ${{ github.run_number }})
-          draft: false
-          prerelease: false
+          tag_name: v1.0.0-build.${{ github.run_number }}
+          name: Vox Studio v1.0.0 (Build #${{ github.run_number }})
+          generate_release_notes: true
           files: |
-            release-artifacts/VoxStudio-v1.0.0-${{ github.run_number }}.apk
-            release-artifacts/VoxStudio-v1.0.0-${{ github.run_number }}.aab
+            dist/VoxStudio-v1.0.0-${{ github.run_number }}.apk
+            dist/VoxStudio-v1.0.0-debug-${{ github.run_number }}.apk
+            dist/VoxStudio-v1.0.0-${{ github.run_number }}.aab
+
+      - name: Scrub Ephemeral Keystores
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/debug.keystore"
